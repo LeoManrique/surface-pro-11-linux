@@ -115,12 +115,12 @@
 #define QSPI_DMA_RX_IRQ_EN	(BIT(4) | BIT(3) | BIT(2) | BIT(0))
 
 /* QSPI lane flags for gpi_spi_config.qspi_lane_flags */
-#define QSPI_SINGLE_SDR		0x000
-#define QSPI_QUAD_SDR		BIT(9)
+#define QSPI_SINGLE_SDR		1
+#define QSPI_QUAD_SDR		4
 
 /* QSPI defaults */
 #define QSPI_DEFAULT_READ_OPCODE	0xEB
-#define QSPI_DEFAULT_DUMMY_CLK_CNT	8
+#define QSPI_DEFAULT_DUMMY_CLK_CNT	4
 #define QSPI_DEFAULT_TX_CMD_LEN		4
 #define QSPI_DEFAULT_MAX_SPEED_HZ	20000000
 
@@ -491,18 +491,14 @@ spi_gsi_callback_result(void *cb, const struct dmaengine_result *result)
 {
 	struct spi_controller *spi = cb;
 
-	spi->cur_msg->status = -EIO;
 	if (result->result != DMA_TRANS_NOERROR) {
 		dev_err(&spi->dev, "DMA txn failed: %d\n", result->result);
-		spi_finalize_current_transfer(spi);
-		return;
-	}
-
-	if (!result->residue) {
-		spi->cur_msg->status = 0;
-		dev_dbg(&spi->dev, "DMA txn completed\n");
-	} else {
+		spi->cur_msg->status = -EIO;
+	} else if (result->residue) {
 		dev_err(&spi->dev, "DMA xfer has pending: %d\n", result->residue);
+		spi->cur_msg->status = -EIO;
+	} else {
+		dev_dbg(&spi->dev, "DMA txn completed\n");
 	}
 
 	spi_finalize_current_transfer(spi);
@@ -574,10 +570,25 @@ static int setup_gsi_xfer(struct spi_transfer *xfer, struct spi_geni_master *mas
 	if (spi_geni_is_qspi(mas)) {
 		peripheral.qspi_mode = true;
 
-		/* SP11 QSPI HID standalone writes and read data phases use quad SDR. */
-		peripheral.qspi_lane_flags = QSPI_QUAD_SDR;
+		/*
+		 * Default to single-lane (command phase and standard SPI
+		 * responses). Only enable quad-lane when the device DTS
+		 * declares spi-rx-bus-width = <4> and this transfer is a read.
+		 */
+		peripheral.qspi_lane_flags = QSPI_SINGLE_SDR;
 
-		if (peripheral.cmd == SPI_TX_RX && xfer->tx_buf) {
+		if (xfer->rx_buf && (spi_slv->mode & SPI_RX_QUAD))
+			peripheral.qspi_lane_flags = QSPI_QUAD_SDR;
+
+		if (xfer->tx_buf == spi->dummy_tx && xfer->rx_buf) {
+			/*
+			 * Core-substituted dummy TX (SPI_CONTROLLER_MUST_TX).
+			 * This is a pure read phase, not a command, so don't
+			 * let the opcode test below downgrade it to a write.
+			 */
+			peripheral.cmd = SPI_RX;
+			peripheral.dummy_clk_cnt = mas->qspi.dummy_clk_cnt;
+		} else if (peripheral.cmd == SPI_TX_RX && xfer->tx_buf) {
 			const u8 *tx = xfer->tx_buf;
 
 			if (tx[0] == mas->qspi.read_opcode) {
